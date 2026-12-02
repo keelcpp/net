@@ -1,0 +1,13 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(keel)
+if(UNIX AND NOT APPLE)
+    find_dependency(Threads)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/keel_netTargets.cmake")
+if(NOT TARGET keel::net AND TARGET keel::keel_net)
+    add_library(keel::net ALIAS keel::keel_net)
+endif()
+check_required_components(keel_net)
