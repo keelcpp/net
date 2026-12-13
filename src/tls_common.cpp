@@ -131,7 +131,7 @@ Result<TlsServerContext> TlsServerContext::create(const TlsServerConfig& cfg, Al
 
 TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
     if (this != &other) {
-        (void)close();
+        keel::discard(close());
         m_impl = other.m_impl;
         m_alloc = other.m_alloc;
         other.m_impl = nullptr;

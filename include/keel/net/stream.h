@@ -26,7 +26,7 @@ public:
         if (!m_tls.is_open()) m_mode = Mode::Closed;
     }
 
-    ~NetStream() noexcept { (void)close(); }
+    ~NetStream() noexcept { keel::discard(close()); }
 
     NetStream(const NetStream&) = delete;
     NetStream& operator=(const NetStream&) = delete;
@@ -38,7 +38,7 @@ public:
 
     NetStream& operator=(NetStream&& other) noexcept {
         if (this != &other) {
-            (void)close();
+            keel::discard(close());
             m_tcp = keel::move(other.m_tcp);
             m_tls = keel::move(other.m_tls);
             m_mode = other.m_mode;

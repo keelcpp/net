@@ -161,7 +161,7 @@ private:
 class TlsStream {
 public:
     constexpr TlsStream() noexcept = default;
-    ~TlsStream() noexcept { (void)close(); }
+    ~TlsStream() noexcept { keel::discard(close()); }
 
     TlsStream(const TlsStream&) = delete;
     TlsStream& operator=(const TlsStream&) = delete;

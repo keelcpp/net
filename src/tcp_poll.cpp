@@ -174,7 +174,7 @@ static constexpr OsSocket kOsInvalid = INVALID_SOCKET;
 
 void close_os_socket(OsSocket s) noexcept {
     if (s != INVALID_SOCKET) {
-        (void)::closesocket(s);
+        keel::discard(::closesocket(s));
     }
 }
 
@@ -202,14 +202,14 @@ static constexpr OsSocket kOsInvalid = -1;
 
 void close_os_socket(OsSocket fd) noexcept {
     if (fd >= 0) {
-        (void)::close(fd);
+        keel::discard(::close(fd));
     }
 }
 
 [[nodiscard]] Error set_nonblocking_and_flags(OsSocket fd) noexcept {
     const int fd_flags = ::fcntl(fd, F_GETFD, 0); // keel-lint: ignore
     if (fd_flags >= 0) {
-        (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+        keel::discard(::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC));
     }
     const int fl = ::fcntl(fd, F_GETFL, 0); // keel-lint: ignore
     if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
@@ -217,7 +217,7 @@ void close_os_socket(OsSocket fd) noexcept {
     }
 #if defined(SO_NOSIGPIPE)
     int one = 1; // keel-lint: ignore
-    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    keel::discard(::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)));
 #endif
     return Error::ok();
 }
@@ -318,8 +318,8 @@ Result<WakePipe> WakePipe::create() noexcept {
     for (usize i = 0; i < 2; ++i) {
         const Error err = set_nonblocking_and_flags(fds[i]);
         if (err.is_err()) {
-            (void)::close(fds[0]);
-            (void)::close(fds[1]);
+            keel::discard(::close(fds[0]));
+            keel::discard(::close(fds[1]));
             return err;
         }
     }
@@ -493,15 +493,15 @@ Result<TcpStream> TcpStream::connect(SocketAddr remote, const TcpOptions& opts) 
 
     if (opts.nodelay) {
         int one = 1; // keel-lint: ignore
-        (void)::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+        keel::discard(::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one)));
     }
     if (opts.keepalive) {
         int one = 1; // keel-lint: ignore
-        (void)::setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+        keel::discard(::setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one)));
     }
     if (opts.reuse_addr) {
         int one = 1; // keel-lint: ignore
-        (void)::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        keel::discard(::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one)));
     }
 
     if (opts.local_bind.has_value()) {
@@ -783,18 +783,18 @@ Result<TcpListener> TcpListener::bind(SocketAddr local, const ListenOptions& opt
 #if defined(_WIN32)
     if (!opts.reuse_addr) {
         int one = 1; // keel-lint: ignore
-        (void)::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+        keel::discard(::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one)));
     }
 #else
     if (opts.reuse_addr) {
         int one = 1; // keel-lint: ignore
-        (void)::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        keel::discard(::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)));
     }
 #endif
 
     if (local.ip.is_v6()) {
         int v6only = opts.ipv6_only ? 1 : 0; // keel-lint: ignore
-        (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        keel::discard(::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only)));
     }
 
     const RawSockAddr sa = to_sockaddr(local);
@@ -843,7 +843,7 @@ Result<TcpStream> TcpListener::accept(
                 return nb_err;
             }
             int one = 1; // keel-lint: ignore
-            (void)::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+            keel::discard(::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one)));
             return TcpStream::from_native(to_native(client), 30000, cancel_flag);
         }
 

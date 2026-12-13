@@ -455,7 +455,7 @@ Result<SmallArray<SocketAddr, 4>> resolve_host(
     }
 
 #if defined(__EMSCRIPTEN__)
-    (void)family;
+    keel::unused(family);
     return Error{ErrorCode::NotSupported, 0};
 #else
     KEEL_TRY(detail::ensure_net_initialized());

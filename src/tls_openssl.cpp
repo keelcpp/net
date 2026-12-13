@@ -317,8 +317,8 @@ struct OpenSslApi {
 #undef LOAD_CRYPTO
 
         // Pin both dynamic libraries for process lifetime so internal OpenSSL atexit hooks remain valid.
-        (void)ssl_lib.release();
-        (void)crypto_lib.release();
+        keel::discard(ssl_lib.release());
+        keel::discard(crypto_lib.release());
         return true;
     }
 };
@@ -520,7 +520,7 @@ int on_alpn_select( // keel-lint: ignore
     for (;;) {
         X509* cert = api->PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
         if (!cert) break;
-        (void)api->X509_STORE_add_cert(store, cert);
+        keel::discard(api->X509_STORE_add_cert(store, cert));
         api->X509_free(cert);
         ++count;
     }
@@ -624,21 +624,21 @@ Result<SelfSignedCert> ossl_generate_self_signed(StringRef common_name, Allocato
         return Error{ErrorCode::IoError, 0};
     }
 
-    (void)api->X509_set_version(x509, 2); // X.509v3
+    keel::discard(api->X509_set_version(x509, 2)); // X.509v3
     u64 rand_serial = 1;
-    (void)os_random_bytes(MutByteRef(reinterpret_cast<u8*>(&rand_serial), sizeof(rand_serial)));
+    keel::discard(os_random_bytes(MutByteRef(reinterpret_cast<u8*>(&rand_serial), sizeof(rand_serial))));
     const long serial_val = as<i32>((rand_serial & 0x7FFFFFFEu) + 1u); // keel-lint: ignore
-    (void)api->ASN1_INTEGER_set(api->X509_get_serialNumber(x509), serial_val);
-    (void)api->X509_gmtime_adj(api->X509_getm_notBefore(x509), -3600);
-    (void)api->X509_gmtime_adj(api->X509_getm_notAfter(x509), 31536000L); // 365 days
-    (void)api->X509_set_pubkey(x509, pkey);
+    keel::discard(api->ASN1_INTEGER_set(api->X509_get_serialNumber(x509), serial_val));
+    keel::discard(api->X509_gmtime_adj(api->X509_getm_notBefore(x509), -3600));
+    keel::discard(api->X509_gmtime_adj(api->X509_getm_notAfter(x509), 31536000L)); // 365 days
+    keel::discard(api->X509_set_pubkey(x509, pkey));
 
     ArenaTemp scratch = get_scratch(alloc);
     SmallString<128> cn_cstr(scratch.allocator());
     cn_cstr.assign(common_name);
 
     X509_NAME* name = api->X509_get_subject_name(x509);
-    (void)api->X509_NAME_add_entry_by_txt(
+    keel::discard(api->X509_NAME_add_entry_by_txt(
         name,
         "CN",
         kMbstringAsc,
@@ -646,14 +646,14 @@ Result<SelfSignedCert> ossl_generate_self_signed(StringRef common_name, Allocato
         as<i32>(cn_cstr.size()),
         -1,
         0
-    );
-    (void)api->X509_set_issuer_name(x509, name);
+    ));
+    keel::discard(api->X509_set_issuer_name(x509, name));
 
     X509V3_CTX_Raw v3ctx{};
     api->X509V3_set_ctx(&v3ctx, x509, x509, nullptr, nullptr, 0);
 
     if (X509_EXTENSION* bc = api->X509V3_EXT_conf_nid(nullptr, &v3ctx, kNidBasicConstraints, "CA:TRUE")) {
-        (void)api->X509_add_ext(x509, bc, -1);
+        keel::discard(api->X509_add_ext(x509, bc, -1));
         api->X509_EXTENSION_free(bc);
     }
 
@@ -667,7 +667,7 @@ Result<SelfSignedCert> ossl_generate_self_signed(StringRef common_name, Allocato
     }
 
     if (X509_EXTENSION* ext_san = api->X509V3_EXT_conf_nid(nullptr, &v3ctx, kNidSubjectAltName, san.c_str())) {
-        (void)api->X509_add_ext(x509, ext_san, -1);
+        keel::discard(api->X509_add_ext(x509, ext_san, -1));
         api->X509_EXTENSION_free(ext_san);
     }
 
@@ -694,11 +694,11 @@ Result<SelfSignedCert> ossl_generate_self_signed(StringRef common_name, Allocato
 
     const usize cert_len = api->BIO_ctrl_pending(cert_bio);
     out.cert_pem.resize(cert_len);
-    (void)api->BIO_read(cert_bio, out.cert_pem.data(), as<i32>(cert_len));
+    keel::discard(api->BIO_read(cert_bio, out.cert_pem.data(), as<i32>(cert_len)));
 
     const usize key_len = api->BIO_ctrl_pending(key_bio);
     out.private_key_pem.resize(key_len);
-    (void)api->BIO_read(key_bio, out.private_key_pem.data(), as<i32>(key_len));
+    keel::discard(api->BIO_read(key_bio, out.private_key_pem.data(), as<i32>(key_len)));
 
     if (api->PKCS12_create && api->i2d_PKCS12 && api->PKCS12_free) {
         PKCS12* p12 = api->PKCS12_create("", "keel", pkey, x509, nullptr, 0, 0, 0, 0, 0);
@@ -707,7 +707,7 @@ Result<SelfSignedCert> ossl_generate_self_signed(StringRef common_name, Allocato
             if (p12_len > 0) {
                 out.pkcs12_der.resize(as<usize>(p12_len));
                 u8* p = out.pkcs12_der.data();
-                (void)api->i2d_PKCS12(p12, &p);
+                keel::discard(api->i2d_PKCS12(p12, &p));
             }
             api->PKCS12_free(p12);
         }
@@ -739,10 +739,10 @@ Result<TlsClientCtxImpl*> ossl_create_client_ctx(const TlsClientConfig& cfg, All
     SSL_CTX* ctx = api->SSL_CTX_new(api->TLS_client_method());
     if (!ctx) return Error{ErrorCode::IoError, 0};
 
-    (void)api->SSL_CTX_set_options(ctx, kSslOpNoCompression);
+    keel::discard(api->SSL_CTX_set_options(ctx, kSslOpNoCompression));
     const long min_ver = (cfg.min_version == TlsVersion::Tls1_3) ? kTls1_3Version : kTls1_2Version; // keel-lint: ignore
-    (void)api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetMinProtoVersion), min_ver, nullptr);
-    (void)api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetSessCacheMode), kSessCacheClient, nullptr);
+    keel::discard(api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetMinProtoVersion), min_ver, nullptr));
+    keel::discard(api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetSessCacheMode), kSessCacheClient, nullptr));
     api->SSL_CTX_sess_set_new_cb(ctx, on_new_client_session);
 
     if (cfg.verify_mode == TlsVerifyMode::Peer) {
@@ -765,7 +765,7 @@ Result<TlsClientCtxImpl*> ossl_create_client_ctx(const TlsClientConfig& cfg, All
                 return err;
             }
         } else {
-            (void)api->SSL_CTX_set_default_verify_paths(ctx);
+            keel::discard(api->SSL_CTX_set_default_verify_paths(ctx));
         }
     } else {
         api->SSL_CTX_set_verify(ctx, kSslVerifyNone, nullptr);
@@ -812,14 +812,14 @@ Result<TlsServerCtxImpl*> ossl_create_server_ctx(const TlsServerConfig& cfg, All
     SSL_CTX* ctx = api->SSL_CTX_new(api->TLS_server_method());
     if (!ctx) return Error{ErrorCode::IoError, 0};
 
-    (void)api->SSL_CTX_set_options(ctx, kSslOpNoCompression);
+    keel::discard(api->SSL_CTX_set_options(ctx, kSslOpNoCompression));
     const long min_ver = (cfg.min_version == TlsVersion::Tls1_3) ? kTls1_3Version : kTls1_2Version; // keel-lint: ignore
-    (void)api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetMinProtoVersion), min_ver, nullptr);
-    (void)api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetSessCacheMode), kSessCacheServer, nullptr);
+    keel::discard(api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetMinProtoVersion), min_ver, nullptr));
+    keel::discard(api->SSL_CTX_ctrl(ctx, as<i32>(kSslCtrlSetSessCacheMode), kSessCacheServer, nullptr));
 
     u8 sess_ctx_id[16]{};
-    (void)os_random_bytes(MutByteRef(sess_ctx_id, sizeof(sess_ctx_id)));
-    (void)api->SSL_CTX_set_session_id_context(ctx, sess_ctx_id, sizeof(sess_ctx_id));
+    keel::discard(os_random_bytes(MutByteRef(sess_ctx_id, sizeof(sess_ctx_id))));
+    keel::discard(api->SSL_CTX_set_session_id_context(ctx, sess_ctx_id, sizeof(sess_ctx_id)));
 
     bool loaded_creds = false;
     if (!cfg.cert_chain_pem.empty() && !cfg.private_key_pem.empty()) {
@@ -939,26 +939,26 @@ Result<TlsStreamImpl*> ossl_upgrade_client(
         const bool is_ip = IpAddr::parse(clean_host).is_ok();
         if (!is_ip) {
             // RFC 6066: SNI carries DNS hostnames only, never literal IPv4/IPv6 addresses.
-            (void)api->SSL_ctrl(ssl, as<i32>(kSslCtrlSetTlsextHostname), 0, host_cstr.data());
+            keel::discard(api->SSL_ctrl(ssl, as<i32>(kSslCtrlSetTlsextHostname), 0, host_cstr.data()));
         }
         if (ctx->verify_mode == TlsVerifyMode::Peer) {
             if (is_ip) {
-                (void)api->X509_VERIFY_PARAM_set1_ip_asc(api->SSL_get0_param(ssl), host_cstr.c_str());
+                keel::discard(api->X509_VERIFY_PARAM_set1_ip_asc(api->SSL_get0_param(ssl), host_cstr.c_str()));
             } else {
-                (void)api->SSL_set1_host(ssl, host_cstr.c_str());
+                keel::discard(api->SSL_set1_host(ssl, host_cstr.c_str()));
             }
         }
     }
 
     if (!ctx->alpn_wire.empty()) {
-        (void)api->SSL_set_alpn_protos(ssl, ctx->alpn_wire.data(), as<u32>(ctx->alpn_wire.size()));
+        keel::discard(api->SSL_set_alpn_protos(ssl, ctx->alpn_wire.data(), as<u32>(ctx->alpn_wire.size())));
     }
 
     if (resume && !resume->empty()) {
         const u8* p = resume->bytes().data();
         SSL_SESSION* sess = api->d2i_SSL_SESSION(nullptr, &p, as<i32>(resume->bytes().size()));
         if (sess) {
-            (void)api->SSL_set_session(ssl, sess);
+            keel::discard(api->SSL_set_session(ssl, sess));
             api->SSL_SESSION_free(sess);
         }
         api->ERR_clear_error();
@@ -970,7 +970,7 @@ Result<TlsStreamImpl*> ossl_upgrade_client(
     stream->rbio = rbio;
     stream->wbio = wbio;
     stream->owned_client_ctx = owned_ctx;
-    (void)api->SSL_set_ex_data(ssl, 0, stream);
+    keel::discard(api->SSL_set_ex_data(ssl, 0, stream));
 
     const Error hs_err = drive_handshake(api, stream, ctx->verify_mode == TlsVerifyMode::Peer);
     if (hs_err.is_err()) {
@@ -1098,21 +1098,21 @@ Error ossl_stream_close_notify(TlsStreamImpl* s) noexcept {
     }
     const OpenSslApi* api = get_ossl();
     api->ERR_clear_error();
-    (void)api->SSL_shutdown(s->ssl);
+    keel::discard(api->SSL_shutdown(s->ssl));
     s->sent_close_notify = true;
     return flush_wbio(api, s);
 }
 
 TcpStream ossl_stream_downgrade(TlsStreamImpl* s) noexcept {
     if (!s) return TcpStream{};
-    (void)ossl_stream_close_notify(s);
+    keel::discard(ossl_stream_close_notify(s));
     s->open = false;
     return move(s->tcp);
 }
 
 Error ossl_stream_close(TlsStreamImpl* s) noexcept {
     if (!s) return Error::ok();
-    (void)ossl_stream_close_notify(s);
+    keel::discard(ossl_stream_close_notify(s));
     s->open = false;
     return s->tcp.close();
 }

@@ -166,7 +166,7 @@ struct SchannelStream {
         return out;
     }
     out.resize(as<usize>(needed) + 1u);
-    (void)::MultiByteToWideChar(CP_UTF8, 0, s.data(), as<i32>(s.size()), out.data(), needed);
+    keel::discard(::MultiByteToWideChar(CP_UTF8, 0, s.data(), as<i32>(s.size()), out.data(), needed));
     out[as<usize>(needed)] = L'\0';
     return out;
 }
@@ -241,21 +241,21 @@ Result<SelfSignedCert> sch_generate_self_signed(StringRef common_name, Allocator
         ::CertFreeCertificateContext(cert);
         return Error{ErrorCode::IoError, 0};
     }
-    (void)::CertAddCertificateContextToStore(mem_store, cert, CERT_STORE_ADD_ALWAYS, nullptr);
+    keel::discard(::CertAddCertificateContextToStore(mem_store, cert, CERT_STORE_ADD_ALWAYS, nullptr));
 
     SelfSignedCert out(alloc);
 
     DWORD pem_len = 0;
     if (::CryptBinaryToStringA(cert->pbCertEncoded, cert->cbCertEncoded, CRYPT_STRING_BASE64HEADER, nullptr, &pem_len) && pem_len > 1) {
         out.cert_pem.resize(as<usize>(pem_len - 1));
-        (void)::CryptBinaryToStringA(cert->pbCertEncoded, cert->cbCertEncoded, CRYPT_STRING_BASE64HEADER, out.cert_pem.data(), &pem_len);
+        keel::discard(::CryptBinaryToStringA(cert->pbCertEncoded, cert->cbCertEncoded, CRYPT_STRING_BASE64HEADER, out.cert_pem.data(), &pem_len));
     }
 
     CRYPT_DATA_BLOB pfx_blob{0, nullptr};
     if (::PFXExportCertStoreEx(mem_store, &pfx_blob, L"", nullptr, EXPORT_PRIVATE_KEYS) && pfx_blob.cbData > 0) {
         out.pkcs12_der.resize(as<usize>(pfx_blob.cbData));
         pfx_blob.pbData = out.pkcs12_der.data();
-        (void)::PFXExportCertStoreEx(mem_store, &pfx_blob, L"", nullptr, EXPORT_PRIVATE_KEYS);
+        keel::discard(::PFXExportCertStoreEx(mem_store, &pfx_blob, L"", nullptr, EXPORT_PRIVATE_KEYS));
     }
 
     ::CertCloseStore(mem_store, 0);
@@ -297,7 +297,7 @@ Result<TlsClientCtxImpl*> sch_create_client_ctx(const TlsClientConfig& cfg, Allo
         ArenaTemp scratch = get_scratch();
         Array<u8> der(scratch.allocator());
         der.resize(as<usize>(der_len));
-        (void)::CryptStringToBinaryA(cfg.ca_cert_pem.data(), as<DWORD>(cfg.ca_cert_pem.size()), CRYPT_STRING_BASE64HEADER, der.data(), &der_len, nullptr, nullptr);
+        keel::discard(::CryptStringToBinaryA(cfg.ca_cert_pem.data(), as<DWORD>(cfg.ca_cert_pem.size()), CRYPT_STRING_BASE64HEADER, der.data(), &der_len, nullptr, nullptr));
         c->custom_ca_store = ::CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
         if (!c->custom_ca_store || !::CertAddEncodedCertificateToStore(c->custom_ca_store, X509_ASN_ENCODING, der.data(), der_len, CERT_STORE_ADD_ALWAYS, nullptr)) {
             sch_destroy_client_ctx(reinterpret_cast<TlsClientCtxImpl*>(c), alloc);
@@ -491,7 +491,7 @@ Result<TlsStreamImpl*> sch_upgrade_client(
                     return verr;
                 }
             }
-            (void)::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes);
+            keel::discard(::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes));
             s->open = true;
             return reinterpret_cast<TlsStreamImpl*>(s);
         }
@@ -601,7 +601,7 @@ Result<TlsStreamImpl*> sch_upgrade_server(TcpStream&& tcp, const TlsServerCtxImp
         }
 
         if (st == SEC_E_OK) {
-            (void)::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes);
+            keel::discard(::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes));
             s->open = true;
             return reinterpret_cast<TlsStreamImpl*>(s);
         }
@@ -741,7 +741,7 @@ Error sch_stream_close_notify(TlsStreamImpl* raw) noexcept {
         TimeStamp exp{};
         const DWORD flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
                             ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
-        (void)::InitializeSecurityContextW(nullptr, &s->ctxt, nullptr, flags, 0, 0, nullptr, 0, &s->ctxt, &out_desc, &attrs, &exp);
+        keel::discard(::InitializeSecurityContextW(nullptr, &s->ctxt, nullptr, flags, 0, 0, nullptr, 0, &s->ctxt, &out_desc, &attrs, &exp));
         if (out_buf.pvBuffer && out_buf.cbBuffer > 0) {
             const Error err = s->tcp.write_all(ByteRef(static_cast<const u8*>(out_buf.pvBuffer), as<usize>(out_buf.cbBuffer)));
             ::FreeContextBuffer(out_buf.pvBuffer);
@@ -754,7 +754,7 @@ Error sch_stream_close_notify(TlsStreamImpl* raw) noexcept {
 TcpStream sch_stream_downgrade(TlsStreamImpl* raw) noexcept {
     auto* s = reinterpret_cast<SchannelStream*>(raw);
     if (!s) return TcpStream{};
-    (void)sch_stream_close_notify(raw);
+    keel::discard(sch_stream_close_notify(raw));
     s->open = false;
     return move(s->tcp);
 }
@@ -762,7 +762,7 @@ TcpStream sch_stream_downgrade(TlsStreamImpl* raw) noexcept {
 Error sch_stream_close(TlsStreamImpl* raw) noexcept {
     auto* s = reinterpret_cast<SchannelStream*>(raw);
     if (!s) return Error::ok();
-    (void)sch_stream_close_notify(raw);
+    keel::discard(sch_stream_close_notify(raw));
     s->open = false;
     return s->tcp.close();
 }

@@ -123,7 +123,7 @@ static void test_tcp_poll_wake_and_cancel() {
         Array<u8> rx;
         rx.resize(kPayloadBytes);
         if (conn.read_exact(rx.as_mut_ref()).is_ok()) {
-            (void)conn.write_all(rx.as_ref());
+            keel::discard(conn.write_all(rx.as_ref()));
         }
     });
     CHECK(srv_thread.is_ok());
@@ -143,7 +143,7 @@ static void test_tcp_poll_wake_and_cancel() {
     echoed.resize(kPayloadBytes);
     CHECK(client.read_exact(echoed.as_mut_ref()).is_ok());
     CHECK(mem_cmp(tx.data(), echoed.data(), kPayloadBytes) == 0);
-    (void)client.close();
+    keel::discard(client.close());
     srv_thread.value().join();
 
     // Test WakePipe interrupting blocking accept() immediately.
@@ -153,7 +153,7 @@ static void test_tcp_poll_wake_and_cancel() {
 
     auto waker = Thread::spawn([&wake]() {
         sleep_ms(30);
-        (void)wake.notify();
+        keel::discard(wake.notify());
     });
     CHECK(waker.is_ok());
     const u64 t0 = monotonic_ms();
@@ -172,7 +172,7 @@ static void test_tcp_poll_wake_and_cancel() {
         if (ares.is_err()) return;
         TcpStream c = move(ares.value());
         sleep_ms(200);
-        (void)c.close();
+        keel::discard(c.close());
     });
     CHECK(srv2.is_ok());
 
@@ -248,17 +248,17 @@ static void test_tls_starttls_alpn_and_session_resumption() {
         if (a1.is_err()) return;
         NetStream ctrl(move(a1.value()));
         LineReader reader;
-        (void)ctrl.write_str("220 keel-test ready\r\n");
+        keel::discard(ctrl.write_str("220 keel-test ready\r\n"));
         String cmd;
         if (reader.read_line(ctrl, cmd).value_or(false) && cmd == "AUTH TLS") {
-            (void)ctrl.write_str("234 Proceed with TLS\r\n");
+            keel::discard(ctrl.write_str("234 Proceed with TLS\r\n"));
             reader.clear();
             if (ctrl.upgrade_server(sctx).is_ok()) {
                 if (reader.read_line(ctrl, cmd).value_or(false) && cmd == "PBSZ 0") {
-                    (void)ctrl.write_str("200 PBSZ=0\r\n");
+                    keel::discard(ctrl.write_str("200 PBSZ=0\r\n"));
                 }
                 if (reader.read_line(ctrl, cmd).value_or(false) && cmd == "PROT P") {
-                    (void)ctrl.write_str("200 PROT P ok\r\n");
+                    keel::discard(ctrl.write_str("200 PROT P ok\r\n"));
                 }
             }
         }
@@ -274,17 +274,17 @@ static void test_tls_starttls_alpn_and_session_resumption() {
                 for (usize i = 0; i < payload.size(); ++i) {
                     payload[i] = as<u8>((i * 73u + 9u) & 0xFFu);
                 }
-                (void)data.write_all(payload.as_ref());
-                (void)data.close();
+                keel::discard(data.write_all(payload.as_ref()));
+                keel::discard(data.close());
             }
         }
-        (void)ctrl.close();
+        keel::discard(ctrl.close());
 
         // 3. Hostname mismatch client attempt
         auto a3 = listener.accept(5000);
         if (a3.is_ok()) {
             NetStream bad(move(a3.value()));
-            (void)bad.upgrade_server(sctx);
+            keel::discard(bad.upgrade_server(sctx));
         }
     });
     CHECK(srv.is_ok());
@@ -348,8 +348,8 @@ static void test_tls_starttls_alpn_and_session_resumption() {
     if (tls_active_backend() == TlsBackendKind::OpenSsl) {
         CHECK(server_data_reused.load(MemoryOrder::Acquire));
     }
-    (void)data_client.close();
-    (void)ctrl_client.close();
+    keel::discard(data_client.close());
+    keel::discard(ctrl_client.close());
 
     // 3. Hostname mismatch must fail verification under `TlsVerifyMode::Peer`
     auto c3_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), port));
@@ -376,8 +376,8 @@ static void test_tls_starttls_alpn_and_session_resumption() {
         if (ts_res.is_err()) return;
         TlsStream ts = move(ts_res.value());
         const u8 hdr[] = "HTTP/1.1 101 Switching Protocols\r\n\r\nRAW_WS_FRAME";
-        (void)ts.write_all(ByteRef(hdr, sizeof(hdr) - 1));
-        (void)ts.close();
+        keel::discard(ts.write_all(ByteRef(hdr, sizeof(hdr) - 1)));
+        keel::discard(ts.close());
 
         // Conn 2: abrupt TCP drop WITHOUT sending TLS `close_notify` (simulated truncation attack!)
         auto a_abrupt = l2.accept(5000);
@@ -387,11 +387,11 @@ static void test_tls_starttls_alpn_and_session_resumption() {
         if (ts2_res.is_err()) return;
         TlsStream ts2 = move(ts2_res.value());
         const u8 part[] = "PARTIAL_DATA";
-        (void)ts2.write_all(ByteRef(part, sizeof(part) - 1));
+        keel::discard(ts2.write_all(ByteRef(part, sizeof(part) - 1)));
 
         TcpStream borrowed = TcpStream::from_native(raw_fd);
-        (void)borrowed.shutdown(ShutdownMode::Both);
-        (void)borrowed.release_handle();
+        keel::discard(borrowed.shutdown(ShutdownMode::Both));
+        keel::discard(borrowed.release_handle());
 
         while (!client_saw_truncation.load(MemoryOrder::Acquire)) {
             sleep_ms(5);
@@ -493,7 +493,7 @@ static i32 run_cli_tls_serve(StringRef cert_out, StringRef port_file) {
     u8 eof_probe = 0;
     auto eof_res = ns.read(MutByteRef(&eof_probe, 1));
     if (eof_res.is_err() || eof_res.value() != 0u || !ns.received_close_notify()) return 13;
-    (void)ns.close();
+    keel::discard(ns.close());
     return 0;
 }
 
@@ -532,7 +532,7 @@ static i32 run_cli_tls_client(StringRef host, u16 port, StringRef ca_file) {
     auto eof_res = ts.read(MutByteRef(&probe, 1));
     if (eof_res.is_err() || eof_res.value() != 0u || !ts.received_close_notify()) return 25;
     if (mem_cmp(tx.data(), rx.data(), tx.size()) != 0) return 26;
-    (void)ts.close();
+    keel::discard(ts.close());
     return 0;
 }
 

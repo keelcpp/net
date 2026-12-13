@@ -163,14 +163,14 @@ Result<TlsStreamImpl*> apple_upgrade_client(
     auto* s = ::new (mem) AppleStream(move(tcp), alloc);
     s->owned_client_ctx = reinterpret_cast<AppleClientCtx*>(owned_ctx);
     s->ssl = ::SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
-    (void)::SSLSetIOFuncs(s->ssl, apple_io_read, apple_io_write);
-    (void)::SSLSetConnection(s->ssl, s);
-    (void)::SSLSetProtocolVersionMin(s->ssl, (ctx->min_version == TlsVersion::Tls1_3) ? kTLSProtocol13 : kTLSProtocol12);
+    keel::discard(::SSLSetIOFuncs(s->ssl, apple_io_read, apple_io_write));
+    keel::discard(::SSLSetConnection(s->ssl, s));
+    keel::discard(::SSLSetProtocolVersionMin(s->ssl, (ctx->min_version == TlsVersion::Tls1_3) ? kTLSProtocol13 : kTLSProtocol12));
     if (!server_name.empty()) {
-        (void)::SSLSetPeerDomainName(s->ssl, server_name.data(), server_name.size());
+        keel::discard(::SSLSetPeerDomainName(s->ssl, server_name.data(), server_name.size()));
     }
     if (ctx->verify_mode == TlsVerifyMode::None) {
-        (void)::SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnServerAuth, true);
+        keel::discard(::SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnServerAuth, true));
     }
 
     for (;;) {
@@ -197,10 +197,10 @@ Result<TlsStreamImpl*> apple_upgrade_server(TcpStream&& tcp, const TlsServerCtxI
     void* mem = alloc->alloc_bytes(sizeof(AppleStream), alignof(AppleStream));
     auto* s = ::new (mem) AppleStream(move(tcp), alloc);
     s->ssl = ::SSLCreateContext(kCFAllocatorDefault, kSSLServerSide, kSSLStreamType);
-    (void)::SSLSetIOFuncs(s->ssl, apple_io_read, apple_io_write);
-    (void)::SSLSetConnection(s->ssl, s);
-    (void)::SSLSetProtocolVersionMin(s->ssl, (ctx->min_version == TlsVersion::Tls1_3) ? kTLSProtocol13 : kTLSProtocol12);
-    (void)::SSLSetCertificate(s->ssl, ctx->cert_refs);
+    keel::discard(::SSLSetIOFuncs(s->ssl, apple_io_read, apple_io_write));
+    keel::discard(::SSLSetConnection(s->ssl, s));
+    keel::discard(::SSLSetProtocolVersionMin(s->ssl, (ctx->min_version == TlsVersion::Tls1_3) ? kTLSProtocol13 : kTLSProtocol12));
+    keel::discard(::SSLSetCertificate(s->ssl, ctx->cert_refs));
 
     for (;;) {
         const OSStatus st = ::SSLHandshake(s->ssl);
@@ -253,14 +253,14 @@ Error apple_stream_close_notify(TlsStreamImpl* raw) noexcept {
     auto* s = reinterpret_cast<AppleStream*>(raw);
     if (!s || !s->open || s->sent_close_notify || !s->tcp.is_open()) return Error::ok();
     s->sent_close_notify = true;
-    (void)::SSLClose(s->ssl);
+    keel::discard(::SSLClose(s->ssl));
     return Error::ok();
 }
 
 TcpStream apple_stream_downgrade(TlsStreamImpl* raw) noexcept {
     auto* s = reinterpret_cast<AppleStream*>(raw);
     if (!s) return TcpStream{};
-    (void)apple_stream_close_notify(raw);
+    keel::discard(apple_stream_close_notify(raw));
     s->open = false;
     return move(s->tcp);
 }
@@ -268,7 +268,7 @@ TcpStream apple_stream_downgrade(TlsStreamImpl* raw) noexcept {
 Error apple_stream_close(TlsStreamImpl* raw) noexcept {
     auto* s = reinterpret_cast<AppleStream*>(raw);
     if (!s) return Error::ok();
-    (void)apple_stream_close_notify(raw);
+    keel::discard(apple_stream_close_notify(raw));
     s->open = false;
     return s->tcp.close();
 }

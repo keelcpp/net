@@ -38,7 +38,7 @@ struct ListenOptions {
 class TcpStream {
 public:
     constexpr TcpStream() noexcept = default;
-    ~TcpStream() noexcept { (void)close(); }
+    ~TcpStream() noexcept { keel::discard(close()); }
 
     TcpStream(const TcpStream&) = delete;
     TcpStream& operator=(const TcpStream&) = delete;
@@ -53,7 +53,7 @@ public:
 
     TcpStream& operator=(TcpStream&& other) noexcept {
         if (this != &other) {
-            (void)close();
+            keel::discard(close());
             m_handle = other.m_handle;
             m_io_timeout_ms = other.m_io_timeout_ms;
             m_cancel_flag = other.m_cancel_flag;
@@ -120,7 +120,7 @@ private:
 class TcpListener {
 public:
     constexpr TcpListener() noexcept = default;
-    ~TcpListener() noexcept { (void)close(); }
+    ~TcpListener() noexcept { keel::discard(close()); }
 
     TcpListener(const TcpListener&) = delete;
     TcpListener& operator=(const TcpListener&) = delete;
@@ -131,7 +131,7 @@ public:
 
     TcpListener& operator=(TcpListener&& other) noexcept {
         if (this != &other) {
-            (void)close();
+            keel::discard(close());
             m_handle = other.m_handle;
             other.m_handle = kInvalidSocket;
         }
