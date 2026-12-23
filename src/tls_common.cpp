@@ -7,17 +7,36 @@ namespace keel::net {
 
 namespace detail {
 
+namespace {
+constinit Atomic<u8> g_preferred_tls_backend{0u};
+} // namespace
+
 const TlsBackendVtable* select_tls_backend() noexcept {
-#if defined(_WIN32)
+    const TlsBackendKind pref = from_underlying<TlsBackendKind>(g_preferred_tls_backend.load(MemoryOrder::Acquire));
+    if (pref == TlsBackendKind::Native) {
+        return native_tls_backend();
+    }
+    if (pref == TlsBackendKind::OpenSsl) {
+        if (const TlsBackendVtable* vt = openssl_tls_backend()) return vt;
+    } else if (pref == TlsBackendKind::Schannel) {
+        if (const TlsBackendVtable* vt = schannel_tls_backend()) return vt;
+    } else if (pref == TlsBackendKind::SecureTransport) {
+        if (const TlsBackendVtable* vt = apple_tls_backend()) return vt;
+    }
+
+#if defined(KEEL_FREESTANDING)
+    return native_tls_backend();
+#elif defined(_WIN32)
     if (const TlsBackendVtable* vt = schannel_tls_backend()) return vt;
     if (const TlsBackendVtable* vt = openssl_tls_backend()) return vt;
-    return nullptr;
+    return native_tls_backend();
 #elif defined(__APPLE__)
     if (const TlsBackendVtable* vt = openssl_tls_backend()) return vt;
     if (const TlsBackendVtable* vt = apple_tls_backend()) return vt;
-    return nullptr;
+    return native_tls_backend();
 #elif !defined(__EMSCRIPTEN__)
-    return openssl_tls_backend();
+    if (const TlsBackendVtable* vt = openssl_tls_backend()) return vt;
+    return native_tls_backend();
 #else
     return nullptr;
 #endif
@@ -36,6 +55,10 @@ TlsBackendKind tls_active_backend() noexcept {
     return vt ? vt->kind : TlsBackendKind::None;
 }
 
+void set_preferred_tls_backend(TlsBackendKind kind) noexcept {
+    detail::g_preferred_tls_backend.store(to_underlying(kind), MemoryOrder::Release);
+}
+
 StringRef tls_backend_name(TlsBackendKind kind) noexcept {
     switch (kind) {
     case TlsBackendKind::OpenSsl:
@@ -44,6 +67,8 @@ StringRef tls_backend_name(TlsBackendKind kind) noexcept {
         return "schannel";
     case TlsBackendKind::SecureTransport:
         return "secure_transport";
+    case TlsBackendKind::Native:
+        return "native";
     case TlsBackendKind::None:
     default:
         return "none";
@@ -61,24 +86,27 @@ Result<SelfSignedCert> generate_self_signed_cert(StringRef common_name, Allocato
 
 TlsClientContext::~TlsClientContext() noexcept {
     if (m_impl) {
-        if (const auto* vt = detail::select_tls_backend()) {
+        if (const auto* vt = m_vt ? m_vt : detail::select_tls_backend()) {
             vt->destroy_client_ctx(m_impl, m_alloc);
         }
         m_impl = nullptr;
+        m_vt = nullptr;
     }
 }
 
 TlsClientContext& TlsClientContext::operator=(TlsClientContext&& other) noexcept {
     if (this != &other) {
         if (m_impl) {
-            if (const auto* vt = detail::select_tls_backend()) {
+            if (const auto* vt = m_vt ? m_vt : detail::select_tls_backend()) {
                 vt->destroy_client_ctx(m_impl, m_alloc);
             }
         }
         m_impl = other.m_impl;
         m_alloc = other.m_alloc;
+        m_vt = other.m_vt;
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
     return *this;
 }
@@ -91,29 +119,32 @@ Result<TlsClientContext> TlsClientContext::create(const TlsClientConfig& cfg, Al
     Allocator* a = alloc ? alloc : default_allocator();
     auto res = vt->create_client_ctx(cfg, a);
     if (res.is_err()) return res.error();
-    return TlsClientContext(res.value(), a);
+    return TlsClientContext(res.value(), a, vt);
 }
 
 TlsServerContext::~TlsServerContext() noexcept {
     if (m_impl) {
-        if (const auto* vt = detail::select_tls_backend()) {
+        if (const auto* vt = m_vt ? m_vt : detail::select_tls_backend()) {
             vt->destroy_server_ctx(m_impl, m_alloc);
         }
         m_impl = nullptr;
+        m_vt = nullptr;
     }
 }
 
 TlsServerContext& TlsServerContext::operator=(TlsServerContext&& other) noexcept {
     if (this != &other) {
         if (m_impl) {
-            if (const auto* vt = detail::select_tls_backend()) {
+            if (const auto* vt = m_vt ? m_vt : detail::select_tls_backend()) {
                 vt->destroy_server_ctx(m_impl, m_alloc);
             }
         }
         m_impl = other.m_impl;
         m_alloc = other.m_alloc;
+        m_vt = other.m_vt;
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
     return *this;
 }
@@ -125,8 +156,17 @@ Result<TlsServerContext> TlsServerContext::create(const TlsServerConfig& cfg, Al
     }
     Allocator* a = alloc ? alloc : default_allocator();
     auto res = vt->create_server_ctx(cfg, a);
+    if (res.is_err() && vt->kind != TlsBackendKind::Native &&
+        (!cfg.cert_chain_pem.empty() || !cfg.cert_chain_file.empty())) {
+        if (const auto* nvt = detail::native_tls_backend()) {
+            auto nres = nvt->create_server_ctx(cfg, a);
+            if (nres.is_ok()) {
+                return TlsServerContext(nres.value(), a, nvt);
+            }
+        }
+    }
     if (res.is_err()) return res.error();
-    return TlsServerContext(res.value(), a);
+    return TlsServerContext(res.value(), a, vt);
 }
 
 TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
@@ -134,8 +174,10 @@ TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
         keel::discard(close());
         m_impl = other.m_impl;
         m_alloc = other.m_alloc;
+        m_vt = other.m_vt;
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
     return *this;
 }
@@ -174,7 +216,7 @@ Result<TlsStream> TlsStream::upgrade_client(
         vt->destroy_client_ctx(owned_ctx, a);
         return sres.error();
     }
-    return TlsStream(sres.value(), a);
+    return TlsStream(sres.value(), a, vt);
 }
 
 Result<TlsStream> TlsStream::upgrade_client_ctx(
@@ -185,14 +227,14 @@ Result<TlsStream> TlsStream::upgrade_client_ctx(
     Allocator* alloc
 ) {
     if (!ctx.is_valid()) return Error{ErrorCode::InvalidArgument, 0};
-    const auto* vt = detail::select_tls_backend();
+    const auto* vt = ctx.backend_vtable() ? ctx.backend_vtable() : detail::select_tls_backend();
     if (!vt || !vt->upgrade_client) {
         return Error{ErrorCode::NotSupported, 0};
     }
     Allocator* a = alloc ? alloc : default_allocator();
     auto sres = vt->upgrade_client(move(tcp), ctx.impl(), nullptr, server_name, resume, a);
     if (sres.is_err()) return sres.error();
-    return TlsStream(sres.value(), a);
+    return TlsStream(sres.value(), a, vt);
 }
 
 Result<TlsStream> TlsStream::upgrade_server(
@@ -201,24 +243,24 @@ Result<TlsStream> TlsStream::upgrade_server(
     Allocator* alloc
 ) {
     if (!ctx.is_valid()) return Error{ErrorCode::InvalidArgument, 0};
-    const auto* vt = detail::select_tls_backend();
+    const auto* vt = ctx.backend_vtable() ? ctx.backend_vtable() : detail::select_tls_backend();
     if (!vt || !vt->upgrade_server) {
         return Error{ErrorCode::NotSupported, 0};
     }
     Allocator* a = alloc ? alloc : default_allocator();
     auto sres = vt->upgrade_server(move(tcp), ctx.impl(), a);
     if (sres.is_err()) return sres.error();
-    return TlsStream(sres.value(), a);
+    return TlsStream(sres.value(), a, vt);
 }
 
 bool TlsStream::is_open() const noexcept {
-    const auto* vt = detail::select_tls_backend();
+    const auto* vt = m_vt ? m_vt : detail::select_tls_backend();
     return m_impl && vt && vt->stream_is_open(m_impl);
 }
 
 Result<usize> TlsStream::read(MutByteRef buf) noexcept {
     if (!m_impl) return Error{ErrorCode::InvalidArgument, 0};
-    return detail::select_tls_backend()->stream_read(m_impl, buf);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_read(m_impl, buf);
 }
 
 Error TlsStream::read_exact(MutByteRef buf) noexcept {
@@ -234,7 +276,7 @@ Error TlsStream::read_exact(MutByteRef buf) noexcept {
 
 Result<usize> TlsStream::write(ByteRef data) noexcept {
     if (!m_impl) return Error{ErrorCode::InvalidArgument, 0};
-    return detail::select_tls_backend()->stream_write(m_impl, data);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_write(m_impl, data);
 }
 
 Error TlsStream::write_all(ByteRef data) noexcept {
@@ -250,76 +292,78 @@ Error TlsStream::write_all(ByteRef data) noexcept {
 
 Error TlsStream::close_notify() noexcept {
     if (!m_impl) return Error::ok();
-    return detail::select_tls_backend()->stream_close_notify(m_impl);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_close_notify(m_impl);
 }
 
 TcpStream TlsStream::downgrade_to_tcp() noexcept {
     if (!m_impl) return TcpStream{};
-    const auto* vt = detail::select_tls_backend();
+    const auto* vt = m_vt ? m_vt : detail::select_tls_backend();
     TcpStream raw = vt->stream_downgrade(m_impl);
     vt->destroy_stream(m_impl, m_alloc);
     m_impl = nullptr;
     m_alloc = nullptr;
+    m_vt = nullptr;
     return raw;
 }
 
 Error TlsStream::close() noexcept {
     if (!m_impl) return Error::ok();
-    const auto* vt = detail::select_tls_backend();
+    const auto* vt = m_vt ? m_vt : detail::select_tls_backend();
     const Error err = vt->stream_close(m_impl);
     vt->destroy_stream(m_impl, m_alloc);
     m_impl = nullptr;
     m_alloc = nullptr;
+    m_vt = nullptr;
     return err;
 }
 
 bool TlsStream::is_session_reused() const noexcept {
     if (!m_impl) return false;
-    return detail::select_tls_backend()->stream_session_reused(m_impl);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_session_reused(m_impl);
 }
 
 bool TlsStream::received_close_notify() const noexcept {
     if (!m_impl) return false;
-    return detail::select_tls_backend()->stream_received_close_notify(m_impl);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_received_close_notify(m_impl);
 }
 
 void TlsStream::set_require_close_notify(bool required) noexcept {
     if (m_impl) {
-        detail::select_tls_backend()->stream_set_require_close_notify(m_impl, required);
+        (m_vt ? m_vt : detail::select_tls_backend())->stream_set_require_close_notify(m_impl, required);
     }
 }
 
 Optional<TlsSession> TlsStream::export_session(Allocator* alloc) const {
     if (!m_impl) return kNullOpt;
-    return detail::select_tls_backend()->stream_export_session(m_impl, alloc ? alloc : default_allocator());
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_export_session(m_impl, alloc ? alloc : default_allocator());
 }
 
 StringRef TlsStream::negotiated_alpn() const noexcept {
     if (!m_impl) return {};
-    return detail::select_tls_backend()->stream_alpn(m_impl);
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_alpn(m_impl);
 }
 
 void TlsStream::set_io_timeout_ms(u64 timeout_ms) noexcept {
-    if (m_impl) detail::select_tls_backend()->stream_tcp(m_impl).set_io_timeout_ms(timeout_ms);
+    if (m_impl) (m_vt ? m_vt : detail::select_tls_backend())->stream_tcp(m_impl).set_io_timeout_ms(timeout_ms);
 }
 
 u64 TlsStream::io_timeout_ms() const noexcept {
     if (!m_impl) return 0u;
-    return detail::select_tls_backend()->stream_tcp_const(m_impl).io_timeout_ms();
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_tcp_const(m_impl).io_timeout_ms();
 }
 
 void TlsStream::set_cancel_flag(const Atomic<bool>* flag) noexcept {
-    if (m_impl) detail::select_tls_backend()->stream_tcp(m_impl).set_cancel_flag(flag);
+    if (m_impl) (m_vt ? m_vt : detail::select_tls_backend())->stream_tcp(m_impl).set_cancel_flag(flag);
 }
 
 Result<SocketAddr> TlsStream::local_addr() const noexcept {
     if (!m_impl) return Error{ErrorCode::InvalidArgument, 0};
-    return detail::select_tls_backend()->stream_tcp_const(m_impl).local_addr();
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_tcp_const(m_impl).local_addr();
 }
 
 Result<SocketAddr> TlsStream::peer_addr() const noexcept {
     if (!m_impl) return Error{ErrorCode::InvalidArgument, 0};
-    return detail::select_tls_backend()->stream_tcp_const(m_impl).peer_addr();
+    return (m_vt ? m_vt : detail::select_tls_backend())->stream_tcp_const(m_impl).peer_addr();
 }
 
 // ============================================================================

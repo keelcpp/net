@@ -26,11 +26,69 @@ if(NOT TARGET keel::keel)
     FetchContent_MakeAvailable(keel)
 endif()
 
+if(NOT TARGET keel::crypto)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../crypto/CMakeLists.txt")
+        if(KEEL_NET_NO_EXCEPTIONS_RTTI)
+            set(KEEL_CRYPTO_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+        endif()
+        set(KEEL_CRYPTO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../crypto" "${CMAKE_CURRENT_BINARY_DIR}/_deps/keel_crypto")
+    else()
+        find_package(keel_crypto QUIET CONFIG)
+        if(TARGET keel::keel_crypto AND NOT TARGET keel::crypto)
+            add_library(keel::crypto ALIAS keel::keel_crypto)
+        endif()
+    endif()
+endif()
+if(NOT TARGET keel::crypto)
+    include(FetchContent)
+    if(KEEL_NET_NO_EXCEPTIONS_RTTI)
+        set(KEEL_CRYPTO_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+    endif()
+    set(KEEL_CRYPTO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_crypto
+        GIT_REPOSITORY https://github.com/keelcpp/crypto.git
+        GIT_TAG        main
+    )
+    FetchContent_MakeAvailable(keel_crypto)
+endif()
+
+if(NOT TARGET keel::bignum)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../bignum/CMakeLists.txt")
+        if(KEEL_NET_NO_EXCEPTIONS_RTTI)
+            set(KEEL_BIGNUM_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+        endif()
+        set(KEEL_BIGNUM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../bignum" "${CMAKE_CURRENT_BINARY_DIR}/_deps/keel_bignum")
+    else()
+        find_package(keel_bignum QUIET CONFIG)
+        if(TARGET keel::keel_bignum AND NOT TARGET keel::bignum)
+            add_library(keel::bignum ALIAS keel::keel_bignum)
+        endif()
+    endif()
+endif()
+if(NOT TARGET keel::bignum)
+    include(FetchContent)
+    if(KEEL_NET_NO_EXCEPTIONS_RTTI)
+        set(KEEL_BIGNUM_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+    endif()
+    set(KEEL_BIGNUM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_bignum
+        GIT_REPOSITORY https://github.com/keelcpp/bignum.git
+        GIT_TAG        main
+    )
+    FetchContent_MakeAvailable(keel_bignum)
+endif()
+
 set(KEEL_NET_SOURCES
     src/addr.cpp
     src/uri.cpp
     src/tcp_poll.cpp
     src/tls_common.cpp
+    src/x509.cpp
+    src/tls_native.cpp
     src/tls_openssl.cpp
     src/tls_schannel.cpp
     src/tls_apple.cpp
@@ -39,7 +97,7 @@ set(KEEL_NET_SOURCES
 add_library(keel_net STATIC ${KEEL_NET_SOURCES})
 add_library(keel::net ALIAS keel_net)
 
-target_link_libraries(keel_net PUBLIC keel::keel)
+target_link_libraries(keel_net PUBLIC keel::keel PRIVATE keel::crypto keel::bignum)
 
 target_compile_features(keel_net PUBLIC cxx_std_20)
 set_target_properties(keel_net PROPERTIES

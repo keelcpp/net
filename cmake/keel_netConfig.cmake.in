@@ -2,6 +2,8 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(keel)
+find_dependency(keel_crypto)
+find_dependency(keel_bignum)
 if(UNIX AND NOT APPLE)
     find_dependency(Threads)
 endif()

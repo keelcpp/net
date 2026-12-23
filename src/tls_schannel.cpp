@@ -18,7 +18,12 @@ const TlsBackendVtable* schannel_tls_backend() noexcept { return nullptr; }
 #define SECURITY_WIN32
 #endif
 
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS 1
+#endif
+
 #include <windows.h>
+#include <subauth.h>
 #include <wincrypt.h>
 #include <security.h>
 #include <schannel.h>
@@ -26,6 +31,7 @@ const TlsBackendVtable* schannel_tls_backend() noexcept { return nullptr; }
 
 #include "keel/arena.h"
 #include "keel/fs.h"
+#include "keel/os_random.h"
 #include "keel/utf8.h"
 
 namespace keel::net::detail {
@@ -56,6 +62,7 @@ struct SchannelServerCtx {
 
 struct SchannelStream {
     TcpStream tcp;
+    CredHandle cred{}; // non-owning copy of ctx->cred
     CtxtHandle ctxt{};
     SecPkgContext_StreamSizes sizes{};
     SchannelClientCtx* owned_client_ctx = nullptr;
@@ -68,6 +75,7 @@ struct SchannelStream {
     SmallString<64> alpn_selected;
     bool has_ctxt = false;
     bool open = false;
+    bool is_server = false;
     bool sent_close_notify = false;
     bool got_close_notify = false;
     bool require_close_notify = false;
@@ -76,6 +84,20 @@ struct SchannelStream {
     SchannelStream(TcpStream&& s, Allocator* a) noexcept
         : tcp(move(s)), alloc(a), enc_buf(a), dec_buf(a), alpn_selected(a) {}
 };
+
+static void query_schannel_alpn(SchannelStream* s) noexcept {
+#if defined(SECPKG_ATTR_APPLICATION_PROTOCOL)
+    SecPkgContext_ApplicationProtocol ap{};
+    mem_zero(&ap, sizeof(ap));
+    if (::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_APPLICATION_PROTOCOL, &ap) == SEC_E_OK &&
+        ap.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success &&
+        ap.ProtocolIdSize > 0u) {
+        s->alpn_selected.assign(StringRef(reinterpret_cast<const char*>(ap.ProtocolId), as<usize>(ap.ProtocolIdSize)));
+    }
+#else
+    keel::discard(s);
+#endif
+}
 
 [[nodiscard]] Error verify_schannel_custom_ca(
     SchannelStream* s,
@@ -204,9 +226,10 @@ struct SchannelStream {
 
 Result<SelfSignedCert> sch_generate_self_signed(StringRef common_name, Allocator* alloc) {
     ArenaTemp scratch = get_scratch();
+    const StringRef cn = common_name.empty() ? StringRef("localhost") : common_name;
     String x500(scratch.allocator());
     x500.append("CN=");
-    x500.append(common_name);
+    x500.append(cn);
     auto wx500 = utf8_to_wide(x500.as_ref(), scratch.allocator());
 
     BYTE name_blob_buf[512]{};
@@ -216,12 +239,92 @@ Result<SelfSignedCert> sch_generate_self_signed(StringRef common_name, Allocator
     }
     CERT_NAME_BLOB subject_blob{name_blob_len, name_blob_buf};
 
+    // Create a unique ephemeral 2048-bit exportable RSA key container.
+    u64 rnd_id = 0u;
+    if (const auto rr = os_random_u64(); rr.is_ok()) {
+        rnd_id = rr.value();
+    }
+    wchar_t container_name[48]{};
+    static constexpr wchar_t kPrefix[] = L"keel_ephem_";
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    usize cpos = 0u;
+    while (kPrefix[cpos] != L'\0') {
+        container_name[cpos] = kPrefix[cpos];
+        ++cpos;
+    }
+    for (usize i = 0u; i < 16u; ++i) {
+        container_name[cpos++] = kHex[(rnd_id >> ((15u - i) * 4u)) & 0xFu];
+    }
+    container_name[cpos] = L'\0';
+
+    HCRYPTPROV hprov = 0;
+    if (!::CryptAcquireContextW(&hprov, container_name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET | CRYPT_SILENT)) {
+        return Error{ErrorCode::IoError, as<i32>(::GetLastError())};
+    }
+    HCRYPTKEY hkey = 0;
+    if (!::CryptGenKey(hprov, AT_KEYEXCHANGE, (2048u << 16u) | CRYPT_EXPORTABLE, &hkey)) {
+        const i32 err = as<i32>(::GetLastError());
+        ::CryptReleaseContext(hprov, 0);
+        HCRYPTPROV del_prov = 0;
+        keel::discard(::CryptAcquireContextW(&del_prov, container_name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT));
+        return Error{ErrorCode::IoError, err};
+    }
+
+    // Build X.509v3 Subject Alternative Name extension (DNS:cn, DNS:localhost, IP:127.0.0.1, IP:::1).
+    auto wcn = utf8_to_wide(cn, scratch.allocator());
+    wchar_t wlocal[] = L"localhost";
+    const u8 lo4[4] = {127u, 0u, 0u, 1u};
+    const u8 lo6[16] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u};
+    CERT_ALT_NAME_ENTRY san_entries[4]{};
+    DWORD san_count = 0u;
+    const auto cn_ip = IpAddr::parse(cn);
+    if (cn_ip.is_err()) {
+        san_entries[san_count].dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
+        san_entries[san_count].pwszDNSName = wcn.data();
+        ++san_count;
+    } else {
+        const IpAddr ip = cn_ip.value();
+        san_entries[san_count].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS;
+        if (ip.is_v4()) {
+            san_entries[san_count].IPAddress = {4u, const_cast<BYTE*>(ip.as_v4().octets)};
+        } else {
+            san_entries[san_count].IPAddress = {16u, const_cast<BYTE*>(ip.as_v6().octets)};
+        }
+        ++san_count;
+    }
+    if (cn != "localhost") {
+        san_entries[san_count].dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
+        san_entries[san_count].pwszDNSName = wlocal;
+        ++san_count;
+    }
+    san_entries[san_count].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS;
+    san_entries[san_count].IPAddress = {4u, const_cast<BYTE*>(lo4)};
+    ++san_count;
+    san_entries[san_count].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS;
+    san_entries[san_count].IPAddress = {16u, const_cast<BYTE*>(lo6)};
+    ++san_count;
+
+    CERT_ALT_NAME_INFO alt_info{san_count, san_entries};
+    BYTE san_buf[512]{};
+    DWORD san_len = sizeof(san_buf);
+    CERT_EXTENSION san_ext{};
+    CERT_EXTENSIONS exts{};
+    char san_oid[] = szOID_SUBJECT_ALT_NAME2;
+    if (::CryptEncodeObjectEx(X509_ASN_ENCODING, szOID_SUBJECT_ALT_NAME2, &alt_info, 0, nullptr, san_buf, &san_len)) {
+        san_ext.pszObjId = san_oid;
+        san_ext.fCritical = FALSE;
+        san_ext.Value = {san_len, san_buf};
+        exts.cExtension = 1u;
+        exts.rgExtension = &san_ext;
+    }
+
     CRYPT_KEY_PROV_INFO kp{};
     mem_zero(&kp, sizeof(kp));
     wchar_t prov_name[] = MS_ENH_RSA_AES_PROV_W;
+    kp.pwszContainerName = container_name;
     kp.pwszProvName = prov_name;
     kp.dwProvType = PROV_RSA_AES;
-    kp.dwFlags = CRYPT_MACHINE_KEYSET;
+    kp.dwFlags = 0;
     kp.dwKeySpec = AT_KEYEXCHANGE;
 
     CRYPT_ALGORITHM_IDENTIFIER sig_alg{};
@@ -229,16 +332,24 @@ Result<SelfSignedCert> sch_generate_self_signed(StringRef common_name, Allocator
     char sha256_oid[] = szOID_RSA_SHA256RSA;
     sig_alg.pszObjId = sha256_oid;
 
-    PCCERT_CONTEXT cert = ::CertCreateSelfSignCertificate(0, &subject_blob, 0, &kp, &sig_alg, nullptr, nullptr, nullptr);
+    PCCERT_CONTEXT cert = ::CertCreateSelfSignCertificate(
+        hprov, &subject_blob, 0, &kp, &sig_alg, nullptr, nullptr, exts.cExtension > 0u ? &exts : nullptr);
     if (!cert) {
-        kp.dwFlags = 0;
-        cert = ::CertCreateSelfSignCertificate(0, &subject_blob, 0, &kp, &sig_alg, nullptr, nullptr, nullptr);
-        if (!cert) return Error{ErrorCode::IoError, as<i32>(::GetLastError())};
+        const i32 err = as<i32>(::GetLastError());
+        ::CryptDestroyKey(hkey);
+        ::CryptReleaseContext(hprov, 0);
+        HCRYPTPROV del_prov = 0;
+        keel::discard(::CryptAcquireContextW(&del_prov, container_name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT));
+        return Error{ErrorCode::IoError, err};
     }
 
     HCERTSTORE mem_store = ::CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
     if (!mem_store) {
         ::CertFreeCertificateContext(cert);
+        ::CryptDestroyKey(hkey);
+        ::CryptReleaseContext(hprov, 0);
+        HCRYPTPROV del_prov = 0;
+        keel::discard(::CryptAcquireContextW(&del_prov, container_name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT));
         return Error{ErrorCode::IoError, 0};
     }
     keel::discard(::CertAddCertificateContextToStore(mem_store, cert, CERT_STORE_ADD_ALWAYS, nullptr));
@@ -260,6 +371,10 @@ Result<SelfSignedCert> sch_generate_self_signed(StringRef common_name, Allocator
 
     ::CertCloseStore(mem_store, 0);
     ::CertFreeCertificateContext(cert);
+    ::CryptDestroyKey(hkey);
+    ::CryptReleaseContext(hprov, 0);
+    HCRYPTPROV del_prov = 0;
+    keel::discard(::CryptAcquireContextW(&del_prov, container_name, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT));
     return out;
 }
 
@@ -288,16 +403,28 @@ Result<TlsClientCtxImpl*> sch_create_client_ctx(const TlsClientConfig& cfg, Allo
 #endif
     c->enabled_protocols = protos;
 
-    if (!cfg.ca_cert_pem.empty()) {
+    ArenaTemp scratch = get_scratch();
+    String ca_pem_owned(scratch.allocator());
+    StringRef ca_pem = cfg.ca_cert_pem;
+    if (ca_pem.empty() && !cfg.ca_cert_file.empty()) {
+        auto r = fs_read_text(cfg.ca_cert_file, scratch.allocator());
+        if (r.is_err()) {
+            sch_destroy_client_ctx(reinterpret_cast<TlsClientCtxImpl*>(c), alloc);
+            return r.error();
+        }
+        ca_pem_owned = keel::move(r.value());
+        ca_pem = ca_pem_owned.as_ref();
+    }
+
+    if (!ca_pem.empty()) {
         DWORD der_len = 0;
-        if (!::CryptStringToBinaryA(cfg.ca_cert_pem.data(), as<DWORD>(cfg.ca_cert_pem.size()), CRYPT_STRING_BASE64HEADER, nullptr, &der_len, nullptr, nullptr)) {
+        if (!::CryptStringToBinaryA(ca_pem.data(), as<DWORD>(ca_pem.size()), CRYPT_STRING_BASE64HEADER, nullptr, &der_len, nullptr, nullptr)) {
             sch_destroy_client_ctx(reinterpret_cast<TlsClientCtxImpl*>(c), alloc);
             return Error{ErrorCode::InvalidData, 0};
         }
-        ArenaTemp scratch = get_scratch();
         Array<u8> der(scratch.allocator());
         der.resize(as<usize>(der_len));
-        keel::discard(::CryptStringToBinaryA(cfg.ca_cert_pem.data(), as<DWORD>(cfg.ca_cert_pem.size()), CRYPT_STRING_BASE64HEADER, der.data(), &der_len, nullptr, nullptr));
+        keel::discard(::CryptStringToBinaryA(ca_pem.data(), as<DWORD>(ca_pem.size()), CRYPT_STRING_BASE64HEADER, der.data(), &der_len, nullptr, nullptr));
         c->custom_ca_store = ::CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
         if (!c->custom_ca_store || !::CertAddEncodedCertificateToStore(c->custom_ca_store, X509_ASN_ENCODING, der.data(), der_len, CERT_STORE_ADD_ALWAYS, nullptr)) {
             sch_destroy_client_ctx(reinterpret_cast<TlsClientCtxImpl*>(c), alloc);
@@ -305,17 +432,42 @@ Result<TlsClientCtxImpl*> sch_create_client_ctx(const TlsClientConfig& cfg, Allo
         }
     }
 
-    SCHANNEL_CRED sc{};
-    mem_zero(&sc, sizeof(sc));
-    sc.dwVersion = SCHANNEL_CRED_VERSION;
-    sc.grbitEnabledProtocols = protos;
-    sc.dwFlags = SCH_USE_STRONG_CRYPTO | ((cfg.verify_mode == TlsVerifyMode::None || c->custom_ca_store != nullptr)
-                                              ? SCH_CRED_MANUAL_CRED_VALIDATION
-                                              : SCH_CRED_AUTO_CRED_VALIDATION);
-
+    const DWORD val_flag = (cfg.verify_mode == TlsVerifyMode::None || c->custom_ca_store != nullptr)
+                               ? SCH_CRED_MANUAL_CRED_VALIDATION
+                               : SCH_CRED_AUTO_CRED_VALIDATION;
     TimeStamp expiry{};
     wchar_t pkg_name[] = UNISP_NAME_W;
-    const SECURITY_STATUS st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_OUTBOUND, nullptr, &sc, nullptr, nullptr, &c->cred, &expiry);
+    SECURITY_STATUS st = SEC_E_INTERNAL_ERROR;
+
+#if defined(SCH_CREDENTIALS_VERSION)
+    TLS_PARAMETERS tls_param{};
+    mem_zero(&tls_param, sizeof(tls_param));
+    tls_param.grbitDisabledProtocols = SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT;
+    if (cfg.min_version == TlsVersion::Tls1_3) {
+        tls_param.grbitDisabledProtocols |= SP_PROT_TLS1_2_CLIENT;
+    }
+    SCH_CREDENTIALS sc5{};
+    mem_zero(&sc5, sizeof(sc5));
+    sc5.dwVersion = SCH_CREDENTIALS_VERSION;
+    sc5.dwFlags = SCH_USE_STRONG_CRYPTO | val_flag;
+    sc5.cTlsParameters = 1u;
+    sc5.pTlsParameters = &tls_param;
+    st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_OUTBOUND, nullptr, &sc5, nullptr, nullptr, &c->cred, &expiry);
+    if (st == SEC_E_OK) {
+        c->enabled_protocols = 0u;
+        c->has_cred = true;
+        return reinterpret_cast<TlsClientCtxImpl*>(c);
+    }
+#endif
+
+    if (cfg.min_version != TlsVersion::Tls1_3) {
+        SCHANNEL_CRED sc{};
+        mem_zero(&sc, sizeof(sc));
+        sc.dwVersion = SCHANNEL_CRED_VERSION;
+        sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        sc.dwFlags = SCH_USE_STRONG_CRYPTO | val_flag;
+        st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_OUTBOUND, nullptr, &sc, nullptr, nullptr, &c->cred, &expiry);
+    }
     if (st != SEC_E_OK) {
         sch_destroy_client_ctx(reinterpret_cast<TlsClientCtxImpl*>(c), alloc);
         return Error{ErrorCode::IoError, as<i32>(st)};
@@ -358,23 +510,42 @@ Result<TlsServerCtxImpl*> sch_create_server_ctx(const TlsServerConfig& cfg, Allo
         return Error{ErrorCode::InvalidData, 0};
     }
 
-    DWORD protos = SP_PROT_TLS1_2_SERVER;
-#if defined(SP_PROT_TLS1_3_SERVER)
-    protos |= SP_PROT_TLS1_3_SERVER;
-    if (cfg.min_version == TlsVersion::Tls1_3) protos = SP_PROT_TLS1_3_SERVER;
-#endif
-
-    SCHANNEL_CRED sc{};
-    mem_zero(&sc, sizeof(sc));
-    sc.dwVersion = SCHANNEL_CRED_VERSION;
-    sc.cCreds = 1;
-    sc.paCred = &s->server_cert;
-    sc.grbitEnabledProtocols = protos;
-    sc.dwFlags = SCH_USE_STRONG_CRYPTO;
-
     TimeStamp expiry{};
     wchar_t pkg_name[] = UNISP_NAME_W;
-    const SECURITY_STATUS st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_INBOUND, nullptr, &sc, nullptr, nullptr, &s->cred, &expiry);
+    SECURITY_STATUS st = SEC_E_INTERNAL_ERROR;
+
+#if defined(SCH_CREDENTIALS_VERSION)
+    TLS_PARAMETERS tls_param{};
+    mem_zero(&tls_param, sizeof(tls_param));
+    tls_param.grbitDisabledProtocols = SP_PROT_SSL2_SERVER | SP_PROT_SSL3_SERVER | SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER;
+    if (cfg.min_version == TlsVersion::Tls1_3) {
+        tls_param.grbitDisabledProtocols |= SP_PROT_TLS1_2_SERVER;
+    }
+    SCH_CREDENTIALS sc5{};
+    mem_zero(&sc5, sizeof(sc5));
+    sc5.dwVersion = SCH_CREDENTIALS_VERSION;
+    sc5.cCreds = 1u;
+    sc5.paCred = &s->server_cert;
+    sc5.dwFlags = SCH_USE_STRONG_CRYPTO;
+    sc5.cTlsParameters = 1u;
+    sc5.pTlsParameters = &tls_param;
+    st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_INBOUND, nullptr, &sc5, nullptr, nullptr, &s->cred, &expiry);
+    if (st == SEC_E_OK) {
+        s->has_cred = true;
+        return reinterpret_cast<TlsServerCtxImpl*>(s);
+    }
+#endif
+
+    if (cfg.min_version != TlsVersion::Tls1_3) {
+        SCHANNEL_CRED sc{};
+        mem_zero(&sc, sizeof(sc));
+        sc.dwVersion = SCHANNEL_CRED_VERSION;
+        sc.cCreds = 1;
+        sc.paCred = &s->server_cert;
+        sc.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+        sc.dwFlags = SCH_USE_STRONG_CRYPTO;
+        st = ::AcquireCredentialsHandleW(nullptr, pkg_name, SECPKG_CRED_INBOUND, nullptr, &sc, nullptr, nullptr, &s->cred, &expiry);
+    }
     if (st != SEC_E_OK) {
         sch_destroy_server_ctx(reinterpret_cast<TlsServerCtxImpl*>(s), alloc);
         return Error{ErrorCode::IoError, as<i32>(st)};
@@ -409,6 +580,7 @@ Result<TlsStreamImpl*> sch_upgrade_client(
     auto* ctx = reinterpret_cast<const SchannelClientCtx*>(raw_ctx);
     void* mem = alloc->alloc_bytes(sizeof(SchannelStream), alignof(SchannelStream));
     auto* s = ::new (mem) SchannelStream(move(tcp), alloc);
+    s->cred = ctx->cred;
     s->owned_client_ctx = reinterpret_cast<SchannelClientCtx*>(owned_ctx);
     s->enc_buf.resize(32768);
 
@@ -492,6 +664,7 @@ Result<TlsStreamImpl*> sch_upgrade_client(
                 }
             }
             keel::discard(::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes));
+            query_schannel_alpn(s);
             s->open = true;
             return reinterpret_cast<TlsStreamImpl*>(s);
         }
@@ -520,6 +693,8 @@ Result<TlsStreamImpl*> sch_upgrade_server(TcpStream&& tcp, const TlsServerCtxImp
     auto* ctx = reinterpret_cast<const SchannelServerCtx*>(raw_ctx);
     void* mem = alloc->alloc_bytes(sizeof(SchannelStream), alignof(SchannelStream));
     auto* s = ::new (mem) SchannelStream(move(tcp), alloc);
+    s->cred = ctx->cred;
+    s->is_server = true;
     s->enc_buf.resize(32768);
 
     const DWORD req_flags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY |
@@ -602,6 +777,7 @@ Result<TlsStreamImpl*> sch_upgrade_server(TcpStream&& tcp, const TlsServerCtxImp
 
         if (st == SEC_E_OK) {
             keel::discard(::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes));
+            query_schannel_alpn(s);
             s->open = true;
             return reinterpret_cast<TlsStreamImpl*>(s);
         }
@@ -647,8 +823,13 @@ Result<usize> sch_stream_read(TlsStreamImpl* raw, MutByteRef buf) noexcept {
 
             const SECURITY_STATUS st = ::DecryptMessage(&s->ctxt, &desc, 0, nullptr);
             if (st == SEC_E_OK || st == SEC_I_CONTEXT_EXPIRED) {
+                if (st == SEC_I_CONTEXT_EXPIRED) {
+                    s->enc_len = 0;
+                    s->got_close_notify = true;
+                    s->peer_eof = true;
+                    return usize{0};
+                }
                 usize extra = 0;
-                const u8* extra_ptr = nullptr;
                 for (usize i = 0; i < 4; ++i) {
                     if (bufs[i].BufferType == SECBUFFER_DATA && bufs[i].cbBuffer > 0) {
                         const usize dlen = as<usize>(bufs[i].cbBuffer);
@@ -658,18 +839,72 @@ Result<usize> sch_stream_read(TlsStreamImpl* raw, MutByteRef buf) noexcept {
                         s->dec_len = dlen;
                     } else if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0) {
                         extra = as<usize>(bufs[i].cbBuffer);
-                        extra_ptr = static_cast<const u8*>(bufs[i].pvBuffer);
                     }
                 }
-                if (extra > 0 && extra_ptr) {
-                    mem_move(s->enc_buf.data(), extra_ptr, extra);
+                if (extra > 0 && extra <= s->enc_len) {
+                    mem_move(s->enc_buf.data(), s->enc_buf.data() + (s->enc_len - extra), extra);
                     s->enc_len = extra;
                 } else {
                     s->enc_len = 0;
                 }
-                if (st == SEC_I_CONTEXT_EXPIRED) {
-                    s->got_close_notify = true;
-                    s->peer_eof = true;
+                continue;
+            }
+            if (st == SEC_I_RENEGOTIATE) {
+                usize extra = 0u;
+                for (usize i = 0u; i < 4u; ++i) {
+                    if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0u) {
+                        extra = as<usize>(bufs[i].cbBuffer);
+                    }
+                }
+                if (extra > 0u && extra <= s->enc_len) {
+                    mem_move(s->enc_buf.data(), s->enc_buf.data() + (s->enc_len - extra), extra);
+                    s->enc_len = extra;
+                } else {
+                    s->enc_len = 0u;
+                }
+                const DWORD flags = (s->is_server
+                                         ? (ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY |
+                                            ASC_REQ_EXTENDED_ERROR | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM)
+                                         : (ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                                            ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM));
+                for (;;) {
+                    SecBuffer in_b[2]{};
+                    in_b[0].BufferType = SECBUFFER_TOKEN;
+                    in_b[0].cbBuffer = as<DWORD>(s->enc_len);
+                    in_b[0].pvBuffer = (s->enc_len > 0u) ? s->enc_buf.data() : nullptr;
+                    in_b[1].BufferType = SECBUFFER_EMPTY;
+                    SecBufferDesc in_d{SECBUFFER_VERSION, 2u, in_b};
+                    SecBuffer out_b{0u, SECBUFFER_TOKEN, nullptr};
+                    SecBufferDesc out_d{SECBUFFER_VERSION, 1u, &out_b};
+                    DWORD out_a = 0u;
+                    TimeStamp exp{};
+                    const SECURITY_STATUS rst = s->is_server
+                        ? ::AcceptSecurityContext(&s->cred, &s->ctxt, &in_d, flags, 0u, nullptr, &out_d, &out_a, &exp)
+                        : ::InitializeSecurityContextW(&s->cred, &s->ctxt, nullptr, flags, 0u, 0u, &in_d, 0u, nullptr, &out_d, &out_a, &exp);
+                    if (in_b[1].BufferType == SECBUFFER_EXTRA && in_b[1].cbBuffer > 0u) {
+                        const usize ex = as<usize>(in_b[1].cbBuffer);
+                        mem_move(s->enc_buf.data(), s->enc_buf.data() + (s->enc_len - ex), ex);
+                        s->enc_len = ex;
+                    } else if (rst != SEC_E_INCOMPLETE_MESSAGE) {
+                        s->enc_len = 0u;
+                    }
+                    if (out_b.pvBuffer && out_b.cbBuffer > 0u) {
+                        const Error werr = s->tcp.write_all(ByteRef(static_cast<const u8*>(out_b.pvBuffer), as<usize>(out_b.cbBuffer)));
+                        ::FreeContextBuffer(out_b.pvBuffer);
+                        if (werr.is_err()) return werr;
+                    }
+                    if (rst == SEC_E_OK) {
+                        keel::discard(::QueryContextAttributesW(&s->ctxt, SECPKG_ATTR_STREAM_SIZES, &s->sizes));
+                        break;
+                    }
+                    if (rst == SEC_I_CONTINUE_NEEDED || rst == SEC_E_INCOMPLETE_MESSAGE) {
+                        if (s->enc_len == s->enc_buf.size()) s->enc_buf.resize(s->enc_buf.size() * 2u);
+                        auto rr = s->tcp.read(MutByteRef(s->enc_buf.data() + s->enc_len, s->enc_buf.size() - s->enc_len));
+                        if (rr.is_err() || rr.value() == 0u) return rr.is_err() ? rr.error() : Error{ErrorCode::EndOfFile, 0};
+                        s->enc_len += rr.value();
+                        continue;
+                    }
+                    return Error{ErrorCode::IoError, as<i32>(rst)};
                 }
                 continue;
             }
@@ -739,9 +974,15 @@ Error sch_stream_close_notify(TlsStreamImpl* raw) noexcept {
         SecBufferDesc out_desc{SECBUFFER_VERSION, 1, &out_buf};
         DWORD attrs = 0;
         TimeStamp exp{};
-        const DWORD flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
-                            ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
-        keel::discard(::InitializeSecurityContextW(nullptr, &s->ctxt, nullptr, flags, 0, 0, nullptr, 0, &s->ctxt, &out_desc, &attrs, &exp));
+        const DWORD flags = s->is_server
+                                ? (ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY |
+                                   ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM)
+                                : (ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                                   ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM);
+        const SECURITY_STATUS sst = s->is_server
+            ? ::AcceptSecurityContext(&s->cred, &s->ctxt, nullptr, flags, 0, nullptr, &out_desc, &attrs, &exp)
+            : ::InitializeSecurityContextW(&s->cred, &s->ctxt, nullptr, flags, 0, 0, nullptr, 0, nullptr, &out_desc, &attrs, &exp);
+        keel::discard(sst);
         if (out_buf.pvBuffer && out_buf.cbBuffer > 0) {
             const Error err = s->tcp.write_all(ByteRef(static_cast<const u8*>(out_buf.pvBuffer), as<usize>(out_buf.cbBuffer)));
             ::FreeContextBuffer(out_buf.pvBuffer);

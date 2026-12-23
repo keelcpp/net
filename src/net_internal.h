@@ -54,6 +54,7 @@ struct TlsBackendVtable {
 };
 
 [[nodiscard]] const TlsBackendVtable* select_tls_backend() noexcept;
+[[nodiscard]] const TlsBackendVtable* native_tls_backend() noexcept;
 [[nodiscard]] const TlsBackendVtable* openssl_tls_backend() noexcept;
 [[nodiscard]] const TlsBackendVtable* schannel_tls_backend() noexcept;
 [[nodiscard]] const TlsBackendVtable* apple_tls_backend() noexcept;

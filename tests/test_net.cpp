@@ -3,6 +3,7 @@
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/io.h"
+#include "keel/memory_diag.h"
 #include "keel/thread.h"
 #include "keel/time.h"
 
@@ -448,6 +449,255 @@ static void test_tls_starttls_alpn_and_session_resumption() {
     srv_trunc.value().join();
 }
 
+static void test_native_tls13_and_cross_backend() {
+    // 1. Native <-> Native TLS 1.3: ALPN, SNI, Peer verify, PSK resumption, 128 KiB streaming, NoAllocScope
+    set_preferred_tls_backend(TlsBackendKind::Native);
+    CHECK(tls_active_backend() == TlsBackendKind::Native);
+    {
+        auto cert_res = generate_self_signed_cert("localhost");
+        CHECK(cert_res.is_ok());
+        const SelfSignedCert& cert = cert_res.value();
+        CHECK(!cert.cert_pem.empty());
+        CHECK(!cert.private_key_pem.empty());
+
+        StringRef protos[] = {"ftp-data", "http/1.1"};
+        TlsServerConfig scfg{};
+        scfg.cert_chain_pem = cert.cert_pem.as_ref();
+        scfg.private_key_pem = cert.private_key_pem.as_ref();
+        scfg.alpn_protocols = ArrayRef<StringRef>(protos, 2);
+        auto sctx_res = TlsServerContext::create(scfg);
+        CHECK(sctx_res.is_ok());
+        TlsServerContext sctx = move(sctx_res.value());
+
+        TlsClientConfig ccfg{};
+        ccfg.verify_mode = TlsVerifyMode::Peer;
+        ccfg.ca_cert_pem = cert.cert_pem.as_ref();
+        ccfg.alpn_protocols = ArrayRef<StringRef>(protos, 2);
+        auto cctx_res = TlsClientContext::create(ccfg);
+        CHECK(cctx_res.is_ok());
+        TlsClientContext cctx = move(cctx_res.value());
+
+        auto lres = TcpListener::bind(SocketAddr(Ipv4Addr::loopback(), 0));
+        CHECK(lres.is_ok());
+        TcpListener listener = move(lres.value());
+        const u16 port = listener.local_addr().value().port;
+
+        constexpr usize kStreamBytes = 128u * 1024u;
+        Atomic<bool> srv_reused{false};
+        Atomic<bool> srv_no_alloc_ok{false};
+
+        auto srv = Thread::spawn([&listener, &sctx, &srv_reused, &srv_no_alloc_ok]() {
+            // Conn 1: full 1-RTT handshake, echo small ctrl msg (so client receives NewSessionTicket), then 128 KiB under NoAllocScope
+            auto a1 = listener.accept(5000);
+            if (a1.is_err()) return;
+            auto ts1_res = TlsStream::upgrade_server(move(a1.value()), sctx);
+            if (ts1_res.is_err()) return;
+            TlsStream ts1 = move(ts1_res.value());
+            u8 ping[4]{};
+            if (ts1.read_exact(MutByteRef(ping, 4u)).is_ok()) {
+                keel::discard(ts1.write_all(ByteRef(ping, 4u)));
+            }
+            Array<u8> buf;
+            buf.resize(kStreamBytes);
+            {
+                NoAllocScope guard;
+                const bool rx_ok = ts1.read_exact(buf.as_mut_ref()).is_ok();
+                const bool tx_ok = rx_ok && ts1.write_all(buf.as_ref()).is_ok();
+                srv_no_alloc_ok.store(tx_ok, MemoryOrder::Release);
+            }
+            keel::discard(ts1.close());
+
+            // Conn 2: PSK resumed handshake
+            auto a2 = listener.accept(5000);
+            if (a2.is_ok()) {
+                auto ts2_res = TlsStream::upgrade_server(move(a2.value()), sctx);
+                if (ts2_res.is_ok()) {
+                    TlsStream ts2 = move(ts2_res.value());
+                    srv_reused.store(ts2.is_session_reused(), MemoryOrder::Release);
+                    const u8 ok_msg[] = "RESUMED";
+                    keel::discard(ts2.write_all(ByteRef(ok_msg, 7u)));
+                    keel::discard(ts2.close());
+                }
+            }
+
+            // Conn 3: wrong hostname (client rejects)
+            auto a3 = listener.accept(5000);
+            if (a3.is_ok()) {
+                keel::discard(TlsStream::upgrade_server(move(a3.value()), sctx));
+            }
+        });
+        CHECK(srv.is_ok());
+
+        // Conn 1
+        auto c1_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), port));
+        CHECK(c1_tcp.is_ok());
+        auto ts1_res = TlsStream::upgrade_client_ctx(move(c1_tcp.value()), cctx, "localhost");
+        CHECK(ts1_res.is_ok());
+        TlsStream ts1 = move(ts1_res.value());
+        CHECK(ts1.negotiated_alpn() == "ftp-data");
+        CHECK(!ts1.is_session_reused());
+        ts1.set_require_close_notify(true);
+
+        const u8 ping[4] = {'P', 'I', 'N', 'G'};
+        CHECK(ts1.write_all(ByteRef(ping, 4u)).is_ok());
+        u8 pong[4]{};
+        CHECK(ts1.read_exact(MutByteRef(pong, 4u)).is_ok());
+        CHECK(mem_cmp(ping, pong, 4u) == 0);
+
+        Array<u8> tx;
+        tx.resize(kStreamBytes);
+        for (usize i = 0u; i < kStreamBytes; ++i) tx[i] = as<u8>((i * 41u + 7u) & 0xFFu);
+        Array<u8> rx;
+        rx.resize(kStreamBytes);
+        {
+            NoAllocScope guard;
+            CHECK(ts1.write_all(tx.as_ref()).is_ok());
+            CHECK(ts1.read_exact(rx.as_mut_ref()).is_ok());
+        }
+        CHECK(mem_cmp(tx.data(), rx.data(), kStreamBytes) == 0);
+        u8 eof_b = 0u;
+        auto eof_r = ts1.read(MutByteRef(&eof_b, 1u));
+        CHECK(eof_r.is_ok() && eof_r.value() == 0u && ts1.received_close_notify());
+        auto sess = ts1.export_session();
+        CHECK(sess.has_value());
+        keel::discard(ts1.close());
+        CHECK(srv_no_alloc_ok.load(MemoryOrder::Acquire));
+
+        // Conn 2: PSK resumption
+        auto c2_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), port));
+        CHECK(c2_tcp.is_ok());
+        const TlsSession* resume_ptr = sess.has_value() ? &sess.value() : nullptr;
+        auto ts2_res = TlsStream::upgrade_client_ctx(move(c2_tcp.value()), cctx, "localhost", resume_ptr);
+        CHECK(ts2_res.is_ok());
+        TlsStream ts2 = move(ts2_res.value());
+        CHECK(ts2.is_session_reused());
+        u8 rmsg[7]{};
+        CHECK(ts2.read_exact(MutByteRef(rmsg, 7u)).is_ok());
+        CHECK(mem_cmp(rmsg, "RESUMED", 7u) == 0);
+        keel::discard(ts2.close());
+        CHECK(srv_reused.load(MemoryOrder::Acquire));
+
+        // Conn 3: hostname mismatch
+        auto c3_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), port));
+        CHECK(c3_tcp.is_ok());
+        auto bad_host = TlsStream::upgrade_client_ctx(move(c3_tcp.value()), cctx, "evil.invalid");
+        CHECK(bad_host.is_err());
+
+        // Conn 4: PSK ticket bound to "localhost" MUST NOT be offered/resumed for "evil.invalid"
+        {
+            Atomic<bool> cross_host_reused{false};
+            auto l3_res = TcpListener::bind(SocketAddr(Ipv4Addr::loopback(), 0));
+            CHECK(l3_res.is_ok());
+            TcpListener l3 = move(l3_res.value());
+            const u16 p3 = l3.local_addr().value().port;
+            auto srv3 = Thread::spawn([&l3, &sctx, &cross_host_reused]() {
+                auto a = l3.accept(5000);
+                if (a.is_err()) return;
+                auto ts = TlsStream::upgrade_server(move(a.value()), sctx);
+                if (ts.is_ok()) {
+                    cross_host_reused.store(ts.value().is_session_reused(), MemoryOrder::Release);
+                    keel::discard(ts.value().close());
+                }
+            });
+            auto c_xh_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), p3));
+            CHECK(c_xh_tcp.is_ok());
+            auto bad_resume = TlsStream::upgrade_client_ctx(move(c_xh_tcp.value()), cctx, "evil.invalid", resume_ptr);
+            CHECK(bad_resume.is_err());
+            srv3.value().join();
+            CHECK(!cross_host_reused.load(MemoryOrder::Acquire));
+        }
+
+        // Conn 5: TlsServerContext::create rejects mismatched cert + private key
+        {
+            auto other_cert = generate_self_signed_cert("other.local");
+            CHECK(other_cert.is_ok());
+            if (other_cert.is_ok()) {
+                TlsServerConfig bad_scfg{};
+                bad_scfg.cert_chain_pem = cert.cert_pem.as_ref();
+                bad_scfg.private_key_pem = other_cert.value().private_key_pem.as_ref();
+                auto bad_sctx = TlsServerContext::create(bad_scfg);
+                CHECK(bad_sctx.is_err() && bad_sctx.error().code == ErrorCode::InvalidArgument);
+            }
+        }
+
+        // Conn 6: untrusted CA rejected
+        TlsClientConfig untrusted_cfg{};
+        untrusted_cfg.verify_mode = TlsVerifyMode::Peer;
+        auto l2_res = TcpListener::bind(SocketAddr(Ipv4Addr::loopback(), 0));
+        CHECK(l2_res.is_ok());
+        TcpListener l2 = move(l2_res.value());
+        const u16 p2 = l2.local_addr().value().port;
+        auto srv2 = Thread::spawn([&l2, &sctx]() {
+            auto a = l2.accept(5000);
+            if (a.is_ok()) keel::discard(TlsStream::upgrade_server(move(a.value()), sctx));
+        });
+        auto c4_tcp = TcpStream::connect(SocketAddr(Ipv4Addr::loopback(), p2));
+        CHECK(c4_tcp.is_ok());
+        auto bad_ca = TlsStream::upgrade_client(move(c4_tcp.value()), "localhost", untrusted_cfg);
+        CHECK(bad_ca.is_err());
+        srv2.value().join();
+        srv.value().join();
+    }
+
+    // 2. Cross-backend interop on Windows: Schannel Client <-> Native PEM TLS 1.3 Server
+#if defined(_WIN32)
+    set_preferred_tls_backend(TlsBackendKind::Native);
+    auto cert_res = generate_self_signed_cert("localhost");
+    CHECK(cert_res.is_ok());
+    const SelfSignedCert& cert = cert_res.value();
+
+    StringRef protos[] = {"http/1.1"};
+    TlsServerConfig scfg{};
+    scfg.cert_chain_pem = cert.cert_pem.as_ref();
+    scfg.private_key_pem = cert.private_key_pem.as_ref();
+    scfg.alpn_protocols = ArrayRef<StringRef>(protos, 1);
+    auto sctx_res = TlsServerContext::create(scfg);
+    CHECK(sctx_res.is_ok());
+    TlsServerContext sctx = move(sctx_res.value());
+
+    set_preferred_tls_backend(TlsBackendKind::None);
+    if (tls_active_backend() == TlsBackendKind::Schannel) {
+        auto lres = TcpListener::bind(SocketAddr(Ipv4Addr::loopback(), 0));
+        CHECK(lres.is_ok());
+        TcpListener listener = move(lres.value());
+        const u16 port = listener.local_addr().value().port;
+        auto srv = Thread::spawn([&listener, &sctx]() {
+            auto a = listener.accept(5000);
+            if (a.is_err()) return;
+            auto ts_res = TlsStream::upgrade_server(move(a.value()), sctx);
+            if (ts_res.is_err()) return;
+            TlsStream ts = move(ts_res.value());
+            u8 buf[32]{};
+            auto r = ts.read(MutByteRef(buf, sizeof(buf)));
+            if (r.is_ok() && r.value() > 0u) {
+                keel::discard(ts.write_all(ByteRef(buf, r.value())));
+            }
+            keel::discard(ts.close());
+        });
+        CHECK(srv.is_ok());
+
+        TlsClientConfig ccfg{};
+        ccfg.verify_mode = TlsVerifyMode::Peer;
+        ccfg.ca_cert_pem = cert.cert_pem.as_ref();
+        ccfg.min_version = TlsVersion::Tls1_3;
+        ccfg.alpn_protocols = ArrayRef<StringRef>(protos, 1);
+        auto c_res = TlsStream::connect("localhost", port, ccfg);
+        CHECK(c_res.is_ok());
+        if (c_res.is_ok()) {
+            TlsStream c = move(c_res.value());
+            const u8 msg[] = "SCHANNEL_TO_NATIVE_TLS13";
+            CHECK(c.write_all(ByteRef(msg, sizeof(msg) - 1u)).is_ok());
+            u8 echo[sizeof(msg) - 1u]{};
+            CHECK(c.read_exact(MutByteRef(echo, sizeof(echo))).is_ok());
+            CHECK(mem_cmp(msg, echo, sizeof(echo)) == 0);
+            keel::discard(c.close());
+        }
+        srv.value().join();
+    }
+#endif
+    set_preferred_tls_backend(TlsBackendKind::None);
+}
+
 static i32 run_cli_tls_serve(StringRef cert_out, StringRef port_file) {
     auto cert_res = generate_self_signed_cert("localhost");
     if (cert_res.is_err()) return 2;
@@ -555,6 +805,7 @@ int main(int argc, char** argv) { // keel-lint: ignore
     test_uri_parser();
     test_tcp_poll_wake_and_cancel();
     test_tls_starttls_alpn_and_session_resumption();
+    test_native_tls13_and_cross_backend();
 
     if (g_tests_failed == 0) {
         keel::println("ALL {} CHECKS PASSED!", g_tests_run);

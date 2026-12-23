@@ -17,6 +17,7 @@ namespace detail {
 struct TlsClientCtxImpl;
 struct TlsServerCtxImpl;
 struct TlsStreamImpl;
+struct TlsBackendVtable;
 } // namespace detail
 
 enum class TlsBackendKind : u8 {
@@ -24,6 +25,7 @@ enum class TlsBackendKind : u8 {
     OpenSsl         = 1,
     Schannel        = 2,
     SecureTransport = 3,
+    Native          = 4,
 };
 
 enum class TlsVersion : u8 {
@@ -39,6 +41,8 @@ enum class TlsVerifyMode : u8 {
 [[nodiscard]] bool tls_is_available() noexcept;
 [[nodiscard]] TlsBackendKind tls_active_backend() noexcept;
 [[nodiscard]] StringRef tls_backend_name(TlsBackendKind kind) noexcept;
+// Overrides automatic TLS backend selection (`TlsBackendKind::None` restores default).
+void set_preferred_tls_backend(TlsBackendKind kind) noexcept;
 
 struct SelfSignedCert {
     String cert_pem;
@@ -110,9 +114,10 @@ public:
     TlsClientContext& operator=(const TlsClientContext&) = delete;
 
     constexpr TlsClientContext(TlsClientContext&& other) noexcept
-        : m_impl(other.m_impl), m_alloc(other.m_alloc) {
+        : m_impl(other.m_impl), m_alloc(other.m_alloc), m_vt(other.m_vt) {
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
 
     TlsClientContext& operator=(TlsClientContext&& other) noexcept;
@@ -121,12 +126,15 @@ public:
     [[nodiscard]] constexpr bool is_valid() const noexcept { return m_impl != nullptr; }
     [[nodiscard]] explicit constexpr operator bool() const noexcept { return is_valid(); }
     [[nodiscard]] constexpr detail::TlsClientCtxImpl* impl() const noexcept { return m_impl; }
+    [[nodiscard]] constexpr const detail::TlsBackendVtable* backend_vtable() const noexcept { return m_vt; }
 
 private:
-    constexpr TlsClientContext(detail::TlsClientCtxImpl* p, Allocator* a) noexcept : m_impl(p), m_alloc(a) {}
+    constexpr TlsClientContext(detail::TlsClientCtxImpl* p, Allocator* a, const detail::TlsBackendVtable* vt) noexcept
+        : m_impl(p), m_alloc(a), m_vt(vt) {}
 
     detail::TlsClientCtxImpl* m_impl = nullptr;
     Allocator* m_alloc = nullptr;
+    const detail::TlsBackendVtable* m_vt = nullptr;
 };
 
 class TlsServerContext {
@@ -138,9 +146,10 @@ public:
     TlsServerContext& operator=(const TlsServerContext&) = delete;
 
     constexpr TlsServerContext(TlsServerContext&& other) noexcept
-        : m_impl(other.m_impl), m_alloc(other.m_alloc) {
+        : m_impl(other.m_impl), m_alloc(other.m_alloc), m_vt(other.m_vt) {
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
 
     TlsServerContext& operator=(TlsServerContext&& other) noexcept;
@@ -149,12 +158,15 @@ public:
     [[nodiscard]] constexpr bool is_valid() const noexcept { return m_impl != nullptr; }
     [[nodiscard]] explicit constexpr operator bool() const noexcept { return is_valid(); }
     [[nodiscard]] constexpr detail::TlsServerCtxImpl* impl() const noexcept { return m_impl; }
+    [[nodiscard]] constexpr const detail::TlsBackendVtable* backend_vtable() const noexcept { return m_vt; }
 
 private:
-    constexpr TlsServerContext(detail::TlsServerCtxImpl* p, Allocator* a) noexcept : m_impl(p), m_alloc(a) {}
+    constexpr TlsServerContext(detail::TlsServerCtxImpl* p, Allocator* a, const detail::TlsBackendVtable* vt) noexcept
+        : m_impl(p), m_alloc(a), m_vt(vt) {}
 
     detail::TlsServerCtxImpl* m_impl = nullptr;
     Allocator* m_alloc = nullptr;
+    const detail::TlsBackendVtable* m_vt = nullptr;
 };
 
 // Move-only TLS 1.2 / 1.3 encrypted stream supporting in-place STARTTLS upgrade, session resumption, SNI, and ALPN.
@@ -166,9 +178,11 @@ public:
     TlsStream(const TlsStream&) = delete;
     TlsStream& operator=(const TlsStream&) = delete;
 
-    constexpr TlsStream(TlsStream&& other) noexcept : m_impl(other.m_impl), m_alloc(other.m_alloc) {
+    constexpr TlsStream(TlsStream&& other) noexcept
+        : m_impl(other.m_impl), m_alloc(other.m_alloc), m_vt(other.m_vt) {
         other.m_impl = nullptr;
         other.m_alloc = nullptr;
+        other.m_vt = nullptr;
     }
 
     TlsStream& operator=(TlsStream&& other) noexcept;
@@ -235,10 +249,12 @@ public:
     [[nodiscard]] Result<SocketAddr> peer_addr() const noexcept;
 
 private:
-    constexpr TlsStream(detail::TlsStreamImpl* p, Allocator* a) noexcept : m_impl(p), m_alloc(a) {}
+    constexpr TlsStream(detail::TlsStreamImpl* p, Allocator* a, const detail::TlsBackendVtable* vt) noexcept
+        : m_impl(p), m_alloc(a), m_vt(vt) {}
 
     detail::TlsStreamImpl* m_impl = nullptr;
     Allocator* m_alloc = nullptr;
+    const detail::TlsBackendVtable* m_vt = nullptr;
 };
 
 } // namespace keel::net
